@@ -995,6 +995,7 @@ impl HistoryCollector {
     let mut appended = None;
     let now_utc = Utc::now();
     let now_instant = Instant::now();
+    let snapshot = snapshot.filter(|snapshot| snapshot.item_kind == PlaybackItemKind::Track);
 
     if let Some(current) = &mut self.current {
       if let Some(last_observed_at) = self.last_observed_at {
@@ -1002,14 +1003,17 @@ impl HistoryCollector {
           .saturating_duration_since(last_observed_at)
           .as_millis()
           .min(MAX_INTERVAL_MS as u128) as u64;
-        if current.last_is_playing {
-          current.listened_ms = current.listened_ms.saturating_add(elapsed_ms);
-        }
+        // The position of the same item, if this snapshot still shows it.
+        let progress_ms = snapshot.as_ref().and_then(|snapshot| {
+          let identity = SessionIdentity::from_snapshot(snapshot);
+          (current.identity == identity || current.identity.resolves_to(&identity))
+            .then_some(snapshot.progress_ms)
+        });
+        current.credit(elapsed_ms, progress_ms);
       }
     }
     self.last_observed_at = Some(now_instant);
 
-    let snapshot = snapshot.filter(|snapshot| snapshot.item_kind == PlaybackItemKind::Track);
     match snapshot {
       Some(snapshot) => {
         let identity = SessionIdentity::from_snapshot(&snapshot);
@@ -1111,6 +1115,27 @@ impl ActiveListenSession {
     self.artists = snapshot.metadata.artists.clone();
     self.album = snapshot.metadata.album.clone();
     self.image_url = snapshot.metadata.image_url.clone();
+  }
+
+  /// Adds the listening time of the last `elapsed_ms`, but no more than the
+  /// position moved. A "playing" state whose position does not move (a stale
+  /// state, or a position held at the end of the track) adds nothing, as in
+  /// `PlayCounter`. `progress_ms` is the new position of this item, or `None`
+  /// when the item ended or changed: the time is then capped at what was left
+  /// of the track.
+  fn credit(&mut self, elapsed_ms: u64, progress_ms: Option<u128>) {
+    if !self.last_is_playing {
+      return;
+    }
+    let moved_ms = match progress_ms {
+      Some(progress_ms) => progress_ms.saturating_sub(self.last_progress_ms),
+      None if self.duration_ms > 0 => {
+        u128::from(self.duration_ms).saturating_sub(self.last_progress_ms)
+      }
+      None => u128::from(elapsed_ms),
+    };
+    let credited_ms = u128::from(elapsed_ms).min(moved_ms) as u64;
+    self.listened_ms = self.listened_ms.saturating_add(credited_ms);
   }
 
   fn from_snapshot(snapshot: PlaybackSnapshot, started_at: DateTime<Utc>) -> Self {
@@ -3480,6 +3505,92 @@ mod tests {
     collector.observe(Some(fresh)).unwrap();
 
     assert_eq!(collector.current.as_ref().unwrap().started_at, started_at);
+  }
+
+  fn playing_session(progress_ms: u128) -> ActiveListenSession {
+    let mut snap = snapshot("Song", true);
+    snap.progress_ms = progress_ms;
+    ActiveListenSession::from_snapshot(snap, Utc::now())
+  }
+
+  #[test]
+  fn a_moving_position_credits_the_elapsed_time() {
+    let mut session = playing_session(10_000);
+    session.credit(1_000, Some(11_000));
+    assert_eq!(session.listened_ms, 1_000);
+  }
+
+  #[test]
+  fn a_frozen_position_credits_nothing() {
+    let mut session = playing_session(10_000);
+    session.credit(5_000, Some(10_000));
+    assert_eq!(session.listened_ms, 0);
+  }
+
+  #[test]
+  fn a_position_held_at_the_end_credits_nothing() {
+    let mut session = playing_session(200_000);
+    session.credit(5_000, Some(200_000));
+    assert_eq!(session.listened_ms, 0);
+  }
+
+  #[test]
+  fn a_forward_seek_credits_no_more_than_the_elapsed_time() {
+    let mut session = playing_session(10_000);
+    session.credit(1_000, Some(90_000));
+    assert_eq!(session.listened_ms, 1_000);
+  }
+
+  #[test]
+  fn a_paused_session_credits_nothing() {
+    let mut session = playing_session(10_000);
+    session.last_is_playing = false;
+    session.credit(1_000, Some(11_000));
+    assert_eq!(session.listened_ms, 0);
+  }
+
+  #[test]
+  fn an_ended_item_credits_at_most_what_was_left() {
+    let mut session = playing_session(199_500);
+    session.credit(1_000, None);
+    assert_eq!(session.listened_ms, 500);
+
+    let mut session = playing_session(100_000);
+    session.credit(1_000, None);
+    assert_eq!(session.listened_ms, 1_000);
+  }
+
+  #[test]
+  fn an_ended_item_without_a_duration_credits_the_elapsed_time() {
+    let mut session = playing_session(10_000);
+    session.duration_ms = 0;
+    session.credit(1_000, None);
+    assert_eq!(session.listened_ms, 1_000);
+  }
+
+  #[test]
+  fn a_stale_playing_state_does_not_grow_the_listen() {
+    // #1235: the snapshot keeps saying "playing" while the position stays put.
+    let mut collector = HistoryCollector::default();
+    collector.observe(Some(snapshot("Song", true))).unwrap();
+    for _ in 0..10 {
+      collector.last_observed_at = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+      assert!(collector
+        .observe(Some(snapshot("Song", true)))
+        .unwrap()
+        .is_none());
+    }
+    assert_eq!(collector.current.as_ref().unwrap().listened_ms, 0);
+
+    let mut moved = snapshot("Song", true);
+    moved.progress_ms = 13_000;
+    collector.last_observed_at = Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    collector.observe(Some(moved)).unwrap();
+    let listened_ms = collector.current.as_ref().unwrap().listened_ms;
+    assert!(
+      (2_900..=3_000).contains(&listened_ms),
+      "listened_ms = {listened_ms}"
+    );
   }
 
   #[test]
